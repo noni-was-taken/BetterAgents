@@ -1,7 +1,7 @@
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use ratatui::{
     Frame,
-    crossterm::{execute, terminal::supports_keyboard_enhancement},
+    crossterm::execute,
     crossterm::event::{DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, MouseButton, MouseEvent, MouseEventKind},
     layout::Rect,
     crossterm::event::{self, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -39,14 +39,29 @@ fn gray() -> Color { THEME.lock().unwrap()[1] }
 fn hl() -> Color { THEME.lock().unwrap()[2] }
 fn text() -> Color { THEME.lock().unwrap()[3] }
 
+/// Accent colors from the desktop shell's wallpaper scheme: Caelestia (~/.local/state/caelestia/scheme.json)
+/// if present, else Noctalia's generated Hyprland theme. Keeps the current colors if neither can be read.
 fn load_theme() {
-    let Ok(t) = std::fs::read_to_string(std::env::var("HOME").unwrap_or_default() + "/.config/hypr/config/theme.lua") else { return };
-    let get = |k: &str| -> Option<(u8, u8, u8)> {
-        let l = t.lines().find(|l| l.starts_with(k))?;
-        let h = &l[l.find("rgba(")? + 5..][..6];
-        Some((u8::from_str_radix(&h[0..2], 16).ok()?, u8::from_str_radix(&h[2..4], 16).ok()?, u8::from_str_radix(&h[4..6], 16).ok()?))
+    let home = std::env::var("HOME").unwrap_or_default();
+    let hex = |h: &str| -> Option<(u8, u8, u8)> {
+        let h = h.trim_start_matches('#');
+        Some((u8::from_str_radix(h.get(0..2)?, 16).ok()?, u8::from_str_radix(h.get(2..4)?, 16).ok()?, u8::from_str_radix(h.get(4..6)?, 16).ok()?))
     };
-    let (Some(p), Some(on), Some(out)) = (get("THEME_SINGLE"), get("THEME_STACK"), get("THEME_UNFOCUSED")) else { return };
+    let state = std::env::var("XDG_STATE_HOME").unwrap_or_else(|_| format!("{home}/.local/state"));
+    let caelestia = std::fs::read_to_string(format!("{state}/caelestia/scheme.json")).ok().and_then(|t| {
+        let v: Value = serde_json::from_str(&t).ok()?;
+        let c = |k: &str| v["colours"][k].as_str().and_then(hex);
+        Some((c("primary")?, c("onSurface")?, c("outline")?))
+    });
+    let noctalia = || {
+        let t = std::fs::read_to_string(format!("{home}/.config/hypr/config/theme.lua")).ok()?;
+        let get = |k: &str| -> Option<(u8, u8, u8)> {
+            let l = t.lines().find(|l| l.starts_with(k))?;
+            hex(l.get(l.find("rgba(")? + 5..)?)
+        };
+        Some((get("THEME_SINGLE")?, get("THEME_STACK")?, get("THEME_UNFOCUSED")?))
+    };
+    let Some((p, on, out)) = caelestia.or_else(noctalia) else { return };
     let mix = |a: (u8, u8, u8), b: (u8, u8, u8), t: f32| Color::Rgb((a.0 as f32 * (1. - t) + b.0 as f32 * t) as u8, (a.1 as f32 * (1. - t) + b.1 as f32 * t) as u8, (a.2 as f32 * (1. - t) + b.2 as f32 * t) as u8);
     *THEME.lock().unwrap() = [Color::Rgb(p.0, p.1, p.2), mix(out, on, 0.35), mix((16, 16, 20), p, 0.22), Color::Rgb(on.0, on.1, on.2)];
 }
@@ -57,6 +72,7 @@ struct Agent {
     cwd: String,
     state: String,
     started: u64,
+    active: u64, // last activity (ms): when its job state was last written
     detail: String,
     result: String,
     tokens: u64,
@@ -297,6 +313,11 @@ fn load(acct: Option<u32>) -> Vec<Agent> {
                     s(a, "state")
                 },
                 started: a["startedAt"].as_u64().unwrap_or(0),
+                active: std::fs::metadata(format!("{jobs}{id}/state.json"))
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(a["startedAt"].as_u64().unwrap_or(0), |d| d.as_millis() as u64),
                 detail: s(&st, "detail"),
                 result: st["output"]["result"].as_str().unwrap_or("").to_string(),
                 tokens: st["tokens"].as_u64().unwrap_or(0),
@@ -305,7 +326,7 @@ fn load(acct: Option<u32>) -> Vec<Agent> {
             }
         })
         .collect();
-    agents.sort_by_key(|a| std::cmp::Reverse(a.started));
+    agents.sort_by_key(|a| std::cmp::Reverse(a.active)); // most recently used first, in every group
     agents
 }
 
@@ -643,7 +664,7 @@ fn ui_inner(f: &mut Frame, a: &mut App) {
 
     // header: title + view tabs
     let tab = |on: bool, t: &str| {
-        if on { Span::styled(format!(" {t} "), Style::new().fg(Color::Black).bg(accent()).bold()) } else { Span::styled(format!(" {t} "), Style::new().fg(gray())) }
+        if on { Span::styled(format!(" {t} "), Style::new().fg(Color::Rgb(0, 0, 0)).bg(accent()).bold()) } else { Span::styled(format!(" {t} "), Style::new().fg(gray())) }
     };
     let count = |s: &str| a.agents.iter().filter(|x| status_of(&x.state).0 == s).count();
     let mut head = vec![
@@ -667,7 +688,7 @@ fn ui_inner(f: &mut Frame, a: &mut App) {
     let focused = matches!(a.mode, Mode::Focus);
     // pane title: the focused pane gets a filled accent chip with ▶, the other a dim label
     let tag = |on: bool, t: String| {
-        if on { Span::styled(format!(" ▶ {t} "), Style::new().fg(Color::Black).bg(accent()).bold()) } else { Span::styled(format!(" {t} "), Style::new().fg(gray())) }
+        if on { Span::styled(format!(" ▶ {t} "), Style::new().fg(Color::Rgb(0, 0, 0)).bg(accent()).bold()) } else { Span::styled(format!(" {t} "), Style::new().fg(gray())) }
     };
 
     if a.skills_view {
@@ -749,7 +770,7 @@ fn ui_inner(f: &mut Frame, a: &mut App) {
                 let (_, _, col) = status_of(&ag.state);
                 let mut sp = vec![
                     Span::styled(format!("  {} ", glyph(&ag.state)), Style::new().fg(col)),
-                    Span::styled(format!(" {} ", ag.name), if picked { Style::new().fg(ag.color).bg(hl()).add_modifier(Modifier::BOLD) } else { Style::new().fg(Color::Black).bg(ag.color).add_modifier(Modifier::BOLD) }),
+                    Span::styled(format!(" {} ", ag.name), if picked { Style::new().fg(ag.color).bg(hl()).add_modifier(Modifier::BOLD) } else { Style::new().fg(Color::Rgb(0, 0, 0)).bg(ag.color).add_modifier(Modifier::BOLD) }),
                 ];
                 if a.sess.contains_key(&ag.id) {
                     sp.push(Span::styled(" ▸chat", Style::new().fg(accent())));
@@ -759,7 +780,7 @@ fn ui_inner(f: &mut Frame, a: &mut App) {
                         sp.push(Span::styled(format!(" #{c}"), Style::new().fg(accent()).dim()));
                     }
                 }
-                sp.push(Span::styled(format!("  {}", age(ag.started)), Style::new().fg(gray())));
+                sp.push(Span::styled(format!("  {}", age(ag.active)), Style::new().fg(gray())));
                 items.push(ListItem::new(Line::from(sp)));
             }
         }
@@ -825,7 +846,7 @@ fn ui_inner(f: &mut Frame, a: &mut App) {
             Line::from(vec![Span::styled(ag.name.clone(), Style::new().bold().fg(Color::White)), Span::styled(format!("  {} {label}", glyph(&ag.state)), Style::new().fg(col))]),
             Line::from(Span::styled(ag.cwd.clone(), Style::new().fg(gray()))),
             Line::from(Span::styled(
-                format!("category: {}   tokens: {}   started {} ago", if cat.is_empty() { "—" } else { &cat }, ag.tokens, age(ag.started)),
+                format!("category: {}   tokens: {}   started {} ago · last active {} ago", if cat.is_empty() { "—" } else { &cat }, ag.tokens, age(ag.started), age(ag.active)),
                 Style::new().fg(gray()),
             )),
             Line::raw(""),
@@ -864,7 +885,7 @@ fn footer(f: &mut Frame, a: &App, area: ratatui::layout::Rect) {
     }
     f.render_widget(
         Line::from(vec![
-            Span::styled(format!(" {AUTHOR} "), Style::new().fg(Color::Black).bg(accent()).bold()),
+            Span::styled(format!(" {AUTHOR} "), Style::new().fg(Color::Rgb(0, 0, 0)).bg(accent()).bold()),
             Span::styled(t, Style::new().fg(gray())),
         ]),
         area,
@@ -874,9 +895,12 @@ fn footer(f: &mut Frame, a: &App, area: ratatui::layout::Rect) {
 fn run(term: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
     load_theme();
     let cats = std::fs::read_to_string(cat_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    let mut a = App { accounts: load_accounts(), acct: None, agents: load(None), cats, filter: String::new(), skills: vec![], scats: std::fs::read_to_string(scat_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(), skills_view: false, sk: String::new(), open: Default::default(), flip: Default::default(), head: None, pending: None, by_category: false, sel: String::new(), mode: Mode::Nav, sess: HashMap::new(), msg: String::new(), win_focused: true, full: false, chat: None };
+    let mut a = App { accounts: vec![], acct: None, agents: vec![], cats, filter: String::new(), skills: vec![], scats: std::fs::read_to_string(scat_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(), skills_view: false, sk: String::new(), open: Default::default(), flip: Default::default(), head: None, pending: None, by_category: false, sel: String::new(), mode: Mode::Nav, sess: HashMap::new(), msg: String::new(), win_focused: true, full: false, chat: None };
     let (tx, rx) = mpsc::channel::<(Option<u32>, Vec<Agent>, String)>();
-    let mut loading = false;
+    // first frame draws immediately; sessions and cswap accounts load in the background (~0.9s of CLI calls)
+    kick(&tx, None, None);
+    let mut loading = true;
+    let mut accts = Some(thread::spawn(load_accounts));
     let mut last = Instant::now();
     let (mut dirty, mut last_sig) = (true, 0u64);
     loop {
@@ -896,6 +920,10 @@ fn run(term: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
             a.agents = ag;
             if !msg.is_empty() { a.msg = msg; }
             loading = false;
+        }
+        if accts.as_ref().is_some_and(|h| h.is_finished()) {
+            a.accounts = accts.take().unwrap().join().unwrap_or_default();
+            dirty = true;
         }
         a.sess.retain(|_, s| !s.dead.load(Relaxed));
         if last.elapsed() > Duration::from_secs(5) && !loading {
@@ -1153,7 +1181,8 @@ fn run(term: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
 fn main() -> std::io::Result<()> {
     let mut term = ratatui::init();
     // lets the terminal report Shift+Enter (kitty keyboard protocol)
-    let kbd = supports_keyboard_enhancement().unwrap_or(false);
+    // no support query: it can block startup for up to 2s; terminals without the protocol ignore these codes
+    let kbd = true;
     if kbd {
         let _ = execute!(std::io::stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
     }

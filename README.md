@@ -6,7 +6,7 @@ A terminal dashboard for [Claude Code](https://claude.com/claude-code) backgroun
 - A skills view: every Claude skill grouped by use; pick one to type `/skill` into a session's chat
 - Desktop notification when a session finishes or needs input while you're in another window
 - Open any session's chat inside the dashboard, or in fullscreen
-- Colors follow your Hyprland/Noctalia wallpaper theme; the whole UI darkens when the window loses focus
+- Colors follow your wallpaper theme (Caelestia or Noctalia); the whole UI darkens when the window loses focus
 - Start/stop/delete sessions without leaving the list
 
 Optional: with [claude-swap](https://github.com/realiti4/claude-swap) (`cswap`) installed, each managed account gets its own tab listing that account's sessions.
