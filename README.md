@@ -31,7 +31,7 @@ betteragents
 | List | `a` | switch account tab (needs [claude-swap](https://github.com/realiti4/claude-swap)) |
 | List | `Tab` | switch status / category view |
 | List | `Enter` / `→` / `←` on a group | expand / collapse it |
-| List | `p` | skills view (`p` again for sessions) |
+| List, Chat | `F4` | skills view; `Enter` pastes `/skill` into the chat, `F4`/`Esc` goes back |
 | List | `c` | categorize (`Tab`/arrows pick an existing one) |
 | List | `o` / `s` | bring online / take offline |
 | List | `d` | delete session (asks first) |

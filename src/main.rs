@@ -193,6 +193,21 @@ fn skill_rows(a: &App) -> Vec<(Row, String)> {
     out
 }
 
+fn open_skills(a: &mut App) {
+    a.skills = load_skills(); // re-read each time so new skills show up
+    a.filter.clear();
+    a.skills_view = true;
+}
+
+/// Back to where the skills view was opened from: the chat (with its fullscreen state) or the session list.
+fn close_skills(a: &mut App) {
+    a.filter.clear();
+    a.skills_view = false;
+    if let Some(full) = a.from_chat.take() {
+        (a.mode, a.full) = (Mode::Focus, full);
+    }
+}
+
 fn skill_keys(a: &App) -> Vec<String> {
     skill_rows(a).into_iter().map(|(_, k)| k).collect()
 }
@@ -226,6 +241,7 @@ struct App {
     skills: Vec<Skill>,
     scats: HashMap<String, String>, // skill name -> category ("" = explicitly uncategorized)
     skills_view: bool,
+    from_chat: Option<bool>, // skills opened mid-chat: Some(was fullscreen), so closing returns there
     sk: String, // selected row: a skill name, or "#<category>" for a header
     open: std::collections::HashSet<String>, // expanded skill categories ("#<category>")
     flip: std::collections::HashSet<String>, // session groups toggled away from their default open state
@@ -724,7 +740,7 @@ fn ui_inner(f: &mut Frame, a: &mut App) {
                     Line::from(Span::styled(
                         match &target {
                             Some(t) => format!("Enter → type /{} into {t}'s chat", sk.name),
-                            None => "select a session first (p → sessions)".into(),
+                            None => "select a session first (F4 → sessions)".into(),
                         },
                         Style::new().fg(accent()),
                     )),
@@ -873,9 +889,9 @@ fn footer(f: &mut Frame, a: &App, area: ratatui::layout::Rect) {
         Mode::Prompt(s) => format!(" category › {s}   Tab/↑↓ pick existing [{}] · Enter save · empty clears · Esc cancel", cur_cat_list(a).join(", ")),
         Mode::Confirm => format!(" delete session '{}' permanently? y / n", a.agents.iter().find(|x| x.id == a.sel).map_or("", |x| &x.name)),
         Mode::Nav if !a.msg.is_empty() => format!(" {}", a.msg),
-        Mode::Nav if a.skills_view => " j/k move · Enter/→ expand or use · ← collapse · / search · c categorize · p sessions · q quit".into(),
-        Mode::Focus => " chat focused — keys go to the agent · F3 fullscreen · ← (empty input) or F2 back to list".into(),
-        Mode::Nav => " j/k move · / search · Enter/→ chat · a account · f fullscreen · Tab status/category view · p skills · c categorize · x close chat · o online · s offline · d delete · r refresh · q quit".into(),
+        Mode::Nav if a.skills_view => " j/k move · Enter/→ expand or use · ← collapse · / search · c categorize · F4/Esc back · q quit".into(),
+        Mode::Focus => " chat focused — keys go to the agent · F3 fullscreen · F4 skills · ← (empty input) or F2 back to list".into(),
+        Mode::Nav => " j/k move · / search · Enter/→ chat · a account · f fullscreen · Tab status/category view · F4 skills · c categorize · x close chat · o online · s offline · d delete · r refresh · q quit".into(),
     };
     if matches!(a.mode, Mode::Search) {
         f.set_cursor_position((area.x + AUTHOR.len() as u16 + 2 + 10 + a.filter.chars().count() as u16, area.y));
@@ -895,7 +911,7 @@ fn footer(f: &mut Frame, a: &App, area: ratatui::layout::Rect) {
 fn run(term: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
     load_theme();
     let cats = std::fs::read_to_string(cat_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    let mut a = App { accounts: vec![], acct: None, agents: vec![], cats, filter: String::new(), skills: vec![], scats: std::fs::read_to_string(scat_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(), skills_view: false, sk: String::new(), open: Default::default(), flip: Default::default(), head: None, pending: None, by_category: false, sel: String::new(), mode: Mode::Nav, sess: HashMap::new(), msg: String::new(), win_focused: true, full: false, chat: None };
+    let mut a = App { accounts: vec![], acct: None, agents: vec![], cats, filter: String::new(), skills: vec![], scats: std::fs::read_to_string(scat_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(), skills_view: false, from_chat: None, sk: String::new(), open: Default::default(), flip: Default::default(), head: None, pending: None, by_category: false, sel: String::new(), mode: Mode::Nav, sess: HashMap::new(), msg: String::new(), win_focused: true, full: false, chat: None };
     let (tx, rx) = mpsc::channel::<(Option<u32>, Vec<Agent>, String)>();
     // first frame draws immediately; sessions and cswap accounts load in the background (~0.9s of CLI calls)
     kick(&tx, None, None);
@@ -933,7 +949,9 @@ fn run(term: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
             dirty = true;
             last = Instant::now();
         }
-        fix_sel(&mut a);
+        if !a.skills_view {
+            fix_sel(&mut a); // not while picking a skill: its search would change the target session
+        }
         if a.skills_view {
             let o = skill_keys(&a);
             if !o.contains(&a.sk) {
@@ -1005,6 +1023,10 @@ fn run(term: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
             Mode::Focus => {
                 if k.code == KeyCode::F(3) {
                     a.full = !a.full;
+                } else if k.code == KeyCode::F(4) {
+                    a.from_chat = Some(a.full);
+                    open_skills(&mut a);
+                    a.mode = Mode::Nav;
                 } else if k.code == KeyCode::F(2) || (k.code == KeyCode::Left && a.sess.get(&a.sel).is_some_and(prompt_empty)) {
                     a.mode = Mode::Nav;
                 } else if let Some(s) = a.sess.get_mut(&a.sel) {
@@ -1060,8 +1082,8 @@ fn run(term: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
                 match k.code {
                     KeyCode::Esc if !a.filter.is_empty() => a.filter.clear(),
                     KeyCode::Char('/') => a.mode = Mode::Search,
-                    KeyCode::Char('q') | KeyCode::Esc => break,
-                    KeyCode::Char('p') => a.skills_view = false,
+                    KeyCode::Char('q') => break,
+                    KeyCode::F(4) | KeyCode::Esc => close_skills(&mut a),
                     KeyCode::Char('j') | KeyCode::Down => {
                         if let Some(k) = ord.get((pos + 1).min(ord.len().saturating_sub(1))) { a.sk = k.clone(); }
                     }
@@ -1081,17 +1103,32 @@ fn run(term: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
                     KeyCode::Char('c') if !a.sk.is_empty() && !on_head => a.mode = Mode::Prompt(skill_cat(&a, &a.sk)),
                     KeyCode::Enter if !a.sk.is_empty() => {
                         if a.sel.is_empty() {
-                            a.msg = "select a session first (p → sessions)".into();
+                            a.msg = "select a session first (F4 → sessions)".into();
                         } else {
                             if !a.sess.contains_key(&a.sel) {
+                                a.from_chat = None; // chat closed meanwhile: wait for the new one's prompt
                                 let sz = term.size()?;
                                 let (rows, cols) = (sz.height.saturating_sub(4).max(5), (sz.width * 64 / 100).saturating_sub(2).max(20));
                                 if let Some(s) = spawn(a.acct, &a.sel, rows, cols) { a.sess.insert(a.sel.clone(), s); }
                             }
                             if a.sess.contains_key(&a.sel) {
-                                a.pending = Some((a.sel.clone(), format!("/{} ", a.sk), Instant::now()));
-                                a.skills_view = false;
-                                a.mode = Mode::Focus;
+                                if a.from_chat.is_some() {
+                                    // already in this chat: paste at its cursor, spaced off any draft text
+                                    let txt = format!("/{} ", a.sk);
+                                    if let Some(s) = a.sess.get_mut(&a.sel) {
+                                        let gap = {
+                                            let p = s.parser.lock().unwrap();
+                                            let (row, col) = p.screen().cursor_position();
+                                            col > 2 && p.screen().cell(row, col - 1).is_some_and(|c| !c.contents().trim().is_empty())
+                                        };
+                                        let _ = s.writer.write_all(format!("{}{txt}", if gap { " " } else { "" }).as_bytes());
+                                        let _ = s.writer.flush();
+                                    }
+                                } else {
+                                    a.pending = Some((a.sel.clone(), format!("/{} ", a.sk), Instant::now()));
+                                    a.from_chat = Some(false);
+                                }
+                                close_skills(&mut a);
                             }
                         }
                     }
@@ -1125,10 +1162,7 @@ fn run(term: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
                     KeyCode::Char('c' | 'd' | 'o' | 's' | 'f' | 'x') if on_head => {} // session actions need a session
                     KeyCode::Esc if !a.filter.is_empty() => a.filter.clear(),
                     KeyCode::Char('/') => a.mode = Mode::Search,
-                    KeyCode::Char('p') => {
-                        a.skills = load_skills(); // re-read each time so new skills show up
-                        a.skills_view = true;
-                    }
+                    KeyCode::F(4) => open_skills(&mut a),
                     KeyCode::Char('q') | KeyCode::Esc => break,
                     KeyCode::Char('j') | KeyCode::Down => {
                         if let Some(k) = ord.get((pos + 1).min(ord.len().saturating_sub(1))) { go(&mut a, k); }
